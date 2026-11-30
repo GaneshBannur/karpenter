@@ -1,8 +1,8 @@
 diff --git a/pkg/controllers/node/legacyrepair/controller.go b/pkg/controllers/node/legacyrepair/controller.go
-index 4b3d9af8..c31455d3 100644
+index e625e02..389b838 100644
 --- a/pkg/controllers/node/legacyrepair/controller.go
 +++ b/pkg/controllers/node/legacyrepair/controller.go
-@@ -147,19 +147,7 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
+@@ -152,26 +152,7 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
  	}
  	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)))
  
@@ -10,6 +10,13 @@ index 4b3d9af8..c31455d3 100644
 -	if unhealthyNodeCondition == nil {
 -		return reconcile.Result{}, nil
 -	}
+-	// A node is reconciled when a condition turns unhealthy, usually well before its repair, so create its repair
+-	// counter series now. They take the NodeClaim's labels, which match the Node's but which the node can't rewrite.
+-	conditions := lo.FilterMap(c.policies, func(p replacePolicy, _ int) (corev1.NodeConditionType, bool) {
+-		return p.ConditionType, p.matches(nodeutils.GetCondition(node, p.ConditionType))
+-	})
+-	// This controller records the NodeClaim's own termination mode.
+-	disruption.InitRepairMetrics(nodeClaim, conditions, []string{nodeclaimutils.DisruptionTerminationMode(nodeClaim)})
 -
 -	// If the Node is unhealthy, but has not reached its full toleration disruption
 -	// requeue at the termination time of the unhealthy node
@@ -23,7 +30,7 @@ index 4b3d9af8..c31455d3 100644
  	// In the case of standalone nodeclaim, validate the nodes inside the cluster are healthy before proceeding
  	// to repair the nodes
  	nodePoolName, found := nodeClaim.Labels[v1.NodePoolLabelKey]
-@@ -184,10 +172,24 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
+@@ -196,10 +177,31 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
  			return reconcile.Result{RequeueAfter: 5 * time.Minute}, nil
  		}
  	}
@@ -32,6 +39,13 @@ index 4b3d9af8..c31455d3 100644
 +	if unhealthyNodeCondition == nil {
 +		return reconcile.Result{}, nil
 +	}
++	// A node is reconciled when a condition turns unhealthy, usually well before its repair, so create its repair
++	// counter series now. They take the NodeClaim's labels, which match the Node's but which the node can't rewrite.
++	conditions := lo.FilterMap(c.policies, func(p replacePolicy, _ int) (corev1.NodeConditionType, bool) {
++		return p.ConditionType, p.matches(nodeutils.GetCondition(node, p.ConditionType))
++	})
++	// This controller records the NodeClaim's own termination mode.
++	disruption.InitRepairMetrics(nodeClaim, conditions, []string{nodeclaimutils.DisruptionTerminationMode(nodeClaim)})
 +
 +	// If the Node is unhealthy, but has not reached it's full toleration disruption
 +	// requeue at the termination time of the unhealthy node
@@ -48,7 +62,7 @@ index 4b3d9af8..c31455d3 100644
  	return c.deleteNodeClaim(ctx, nodeClaim, node, unhealthyNodeCondition)
  }
  
-@@ -253,6 +255,7 @@ func (c *Controller) annotateTerminationGracePeriod(ctx context.Context, nodeCla
+@@ -265,6 +267,7 @@ func (c *Controller) annotateTerminationGracePeriod(ctx context.Context, nodeCla
  			return nil
  		}
  	}
@@ -56,7 +70,7 @@ index 4b3d9af8..c31455d3 100644
  	stored := nodeClaim.DeepCopy()
  	terminationTime := c.clock.Now().Format(time.RFC3339)
  	nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{v1.NodeClaimTerminationTimestampAnnotationKey: terminationTime})
-@@ -263,6 +266,7 @@ func (c *Controller) annotateTerminationGracePeriod(ctx context.Context, nodeCla
+@@ -275,6 +278,7 @@ func (c *Controller) annotateTerminationGracePeriod(ctx context.Context, nodeCla
  		}
  		log.FromContext(ctx).WithValues(v1.NodeClaimTerminationTimestampAnnotationKey, terminationTime).Info("annotated nodeclaim")
  	}

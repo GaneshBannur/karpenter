@@ -29,6 +29,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -322,20 +323,49 @@ func recordCandidateDisrupted(cmd *Command, candidate *Candidate) {
 	// Repair records the policy result on the candidate; emit the per-condition/per-image unhealthy-disrupted metric
 	// when the disruption is carried out, not at command production, so an abandoned command doesn't over-count.
 	if condition := candidate.RepairPolicyResult.Condition; cmd.Reason() == v1.DisruptionReasonUnhealthy && condition != "" {
-		// Termination mode reflects the drain bound repair actually applied (candidate.TerminationGracePeriod),
-		// not the NodeClaim's own Spec.TGP — a forceful (0) or bounded policy overrides it. nil means repair
-		// inherited the NodeClaim's mode.
-		mode := nodeclaimutils.DisruptionTerminationMode(candidate.NodeClaim)
-		if tgp := candidate.TerminationGracePeriod; tgp != nil {
-			mode = lo.Ternary(*tgp <= 0, metrics.TerminationModeForceful, metrics.TerminationModeEventual)
-		}
 		NodeClaimsUnhealthyDisruptedTotal.Inc(map[string]string{
 			conditionLabel:               pretty.ToSnakeCase(string(condition)),
 			metrics.NodePoolLabel:        candidate.NodeClaim.Labels[v1.NodePoolLabelKey],
 			metrics.CapacityTypeLabel:    candidate.NodeClaim.Labels[v1.CapacityTypeLabelKey],
 			imageIDLabel:                 candidate.NodeClaim.Status.ImageID,
-			metrics.TerminationModeLabel: mode,
+			metrics.TerminationModeLabel: repairTerminationMode(candidate.NodeClaim, candidate.TerminationGracePeriod),
 		})
+	}
+}
+
+// repairTerminationMode returns the termination mode for a repair with this drain bound. A nil bound keeps the
+// NodeClaim's own mode.
+func repairTerminationMode(nodeClaim *v1.NodeClaim, drainBound *time.Duration) string {
+	if drainBound == nil {
+		return nodeclaimutils.DisruptionTerminationMode(nodeClaim)
+	}
+	return lo.Ternary(*drainBound <= 0, metrics.TerminationModeForceful, metrics.TerminationModeEventual)
+}
+
+// InitRepairMetrics creates the NodeClaim's NodeClaimsDisruptedTotal and NodeClaimsUnhealthyDisruptedTotal series at 0,
+// so rate() and increase() see its first repair. modes applies only to the per-condition series.
+func InitRepairMetrics(nodeClaim *v1.NodeClaim, conditions []corev1.NodeConditionType, modes []string) {
+	nodePool, capacityType := nodeClaim.Labels[v1.NodePoolLabelKey], nodeClaim.Labels[v1.CapacityTypeLabelKey]
+	// This counter records the NodeClaim's own termination mode, whatever drain bound repair applies.
+	metrics.NodeClaimsDisruptedTotal.Add(0, map[string]string{
+		metrics.ReasonLabel:              metrics.UnhealthyReason,
+		metrics.NodePoolLabel:            nodePool,
+		metrics.CapacityTypeLabel:        capacityType,
+		metrics.ConsolidationPolicyLabel: "",
+		metrics.TerminationModeLabel:     nodeclaimutils.DisruptionTerminationMode(nodeClaim),
+	})
+	uniqueModes := lo.Uniq(modes)
+	for _, condition := range lo.Uniq(conditions) {
+		conditionValue := pretty.ToSnakeCase(string(condition))
+		for _, mode := range uniqueModes {
+			NodeClaimsUnhealthyDisruptedTotal.Add(0, map[string]string{
+				conditionLabel:               conditionValue,
+				metrics.NodePoolLabel:        nodePool,
+				metrics.CapacityTypeLabel:    capacityType,
+				imageIDLabel:                 nodeClaim.Status.ImageID,
+				metrics.TerminationModeLabel: mode,
+			})
+		}
 	}
 }
 

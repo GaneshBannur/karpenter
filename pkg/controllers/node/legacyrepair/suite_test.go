@@ -521,5 +521,51 @@ var _ = Describe("Node Health", func() {
 				metrics.TerminationModeLabel:    metrics.TerminationModeGraceful,
 			})
 		})
+		It("should start both repair counters at 0 while an unhealthy node waits out its toleration", func() {
+			nodeClaim.Status.ImageID = "test-image"
+			nodeClaim.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+			node.Labels[v1.CapacityTypeLabelKey] = v1.CapacityTypeOnDemand
+			// The default policy is forceful, but this controller records the NodeClaim's own mode, which is graceful.
+			disruptedLabels := map[string]string{
+				metrics.ReasonLabel:              metrics.UnhealthyReason,
+				metrics.NodePoolLabel:            nodePool.Name,
+				metrics.CapacityTypeLabel:        v1.CapacityTypeOnDemand,
+				metrics.ConsolidationPolicyLabel: "",
+				metrics.TerminationModeLabel:     metrics.TerminationModeGraceful,
+			}
+			unhealthyLabels := map[string]string{
+				disruption.RepairCondition.Name: "bad_node",
+				metrics.NodePoolLabel:           nodePool.Name,
+				metrics.CapacityTypeLabel:       v1.CapacityTypeOnDemand,
+				disruption.ImageID.Name:         "test-image",
+				metrics.TerminationModeLabel:    metrics.TerminationModeGraceful,
+			}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+
+			// A healthy node gets no series.
+			ExpectObjectReconciled(ctx, env.Client, healthController, node)
+			_, found := FindMetricWithLabelValues("karpenter_nodeclaims_disrupted_total", disruptedLabels)
+			Expect(found).To(BeFalse())
+			_, found = FindMetricWithLabelValues("karpenter_nodeclaims_unhealthy_disrupted_total", unhealthyLabels)
+			Expect(found).To(BeFalse())
+
+			// A reconcile during the toleration creates the series at 0.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{
+				Type:               "BadNode",
+				Status:             corev1.ConditionFalse,
+				LastTransitionTime: metav1.Time{Time: env.Clock.Now()},
+			})
+			ExpectApplied(ctx, env.Client, node)
+			ExpectObjectReconciled(ctx, env.Client, healthController, node)
+			ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 0, disruptedLabels)
+			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 0, unhealthyLabels)
+
+			env.Clock.Step(60 * time.Minute)
+			ExpectObjectReconciled(ctx, env.Client, healthController, node)
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp).ToNot(BeNil())
+			ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 1, disruptedLabels)
+			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, unhealthyLabels)
+		})
 	})
 })

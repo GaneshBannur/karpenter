@@ -156,6 +156,13 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
 	if unhealthyNodeCondition == nil {
 		return reconcile.Result{}, nil
 	}
+	// A node is reconciled when a condition turns unhealthy, usually well before its repair, so create its repair
+	// counter series now. They take the NodeClaim's labels, which match the Node's but which the node can't rewrite.
+	conditions := lo.FilterMap(c.policies, func(p replacePolicy, _ int) (corev1.NodeConditionType, bool) {
+		return p.ConditionType, p.matches(nodeutils.GetCondition(node, p.ConditionType))
+	})
+	// This controller records the NodeClaim's own termination mode.
+	disruption.InitRepairMetrics(nodeClaim, conditions, []string{nodeclaimutils.DisruptionTerminationMode(nodeClaim)})
 
 	// If the Node is unhealthy, but has not reached its full toleration disruption
 	// requeue at the termination time of the unhealthy node

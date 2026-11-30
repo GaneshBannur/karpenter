@@ -194,19 +194,138 @@ var _ = Describe("Repair", func() {
 
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
 		metricLabels := map[string]string{
-			"condition":     "bad_node",
-			"nodepool":      nodePool.Name,
-			"capacity_type": v1.CapacityTypeOnDemand,
-			"image_id":      cmds[0].Candidates[0].NodeClaim.Status.ImageID,
+			"condition":        "bad_node",
+			"nodepool":         nodePool.Name,
+			"capacity_type":    v1.CapacityTypeOnDemand,
+			"image_id":         cmds[0].Candidates[0].NodeClaim.Status.ImageID,
+			"termination_mode": metrics.TerminationModeGraceful,
 		}
-		_, found := FindMetricWithLabelValues("karpenter_nodeclaims_unhealthy_disrupted_total", metricLabels)
-		Expect(found).To(BeFalse())
+		// The pass created the series at 0; repair counts the node only once the queue carries out the command.
+		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 0, metricLabels)
 
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
 		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, metricLabels)
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 		ExpectNotFound(ctx, env.Client, nodeClaim)
+	})
+
+	DescribeTable("should start both repair counters at 0 while an unhealthy node waits out its toleration",
+		func(policyTGP, nodeClaimTGP *time.Duration, nodeClaimMode, repairMode string) {
+			useRepairPolicies([]cloudprovider.RepairPolicy{
+				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: policyTGP, Action: cloudprovider.ReplaceNode},
+			})
+			newRepairController()
+			nodeClaim.Status.ImageID = "test-image"
+			if nodeClaimTGP != nil {
+				nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: *nodeClaimTGP}
+			}
+			initNode(nodeClaim, node)
+			disruptedLabels := map[string]string{
+				metrics.ReasonLabel:              metrics.UnhealthyReason,
+				metrics.NodePoolLabel:            nodePool.Name,
+				metrics.CapacityTypeLabel:        v1.CapacityTypeOnDemand,
+				metrics.ConsolidationPolicyLabel: "",
+				metrics.TerminationModeLabel:     nodeClaimMode,
+			}
+			unhealthyLabels := map[string]string{
+				disruption.RepairCondition.Name: "bad_node",
+				metrics.NodePoolLabel:           nodePool.Name,
+				metrics.CapacityTypeLabel:       v1.CapacityTypeOnDemand,
+				disruption.ImageID.Name:         "test-image",
+				metrics.TerminationModeLabel:    repairMode,
+			}
+
+			// A healthy node gets no series.
+			ExpectSingletonReconciled(ctx, repairController)
+			_, found := FindMetricWithLabelValues("karpenter_nodeclaims_disrupted_total", disruptedLabels)
+			Expect(found).To(BeFalse())
+			_, found = FindMetricWithLabelValues("karpenter_nodeclaims_unhealthy_disrupted_total", unhealthyLabels)
+			Expect(found).To(BeFalse())
+
+			// A pass during the toleration creates the series at 0, only for the mode the policy can produce.
+			markUnhealthy(node, "BadNode")
+			ExpectSingletonReconciled(ctx, repairController)
+			Expect(queue.GetCommands()).To(BeEmpty())
+			ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 0, disruptedLabels)
+			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 0, unhealthyLabels)
+			for _, mode := range metrics.TerminationMode.Values {
+				_, found = FindMetricWithLabelValues("karpenter_nodeclaims_unhealthy_disrupted_total",
+					lo.Assign(unhealthyLabels, map[string]string{metrics.TerminationModeLabel: mode.Name}))
+				Expect(found).To(Equal(mode.Name == repairMode))
+			}
+
+			env.Clock.Step(31 * time.Minute)
+			ExpectSingletonReconciled(ctx, repairController)
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 1, disruptedLabels)
+			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, unhealthyLabels)
+		},
+		Entry("when repair keeps the NodeClaim's termination mode", nil, nil, metrics.TerminationModeGraceful, metrics.TerminationModeGraceful),
+		Entry("when the policy terminates forcefully", lo.ToPtr(time.Duration(0)), nil, metrics.TerminationModeGraceful, metrics.TerminationModeForceful),
+		Entry("when the policy bounds the drain", lo.ToPtr(10*time.Minute), nil, metrics.TerminationModeGraceful, metrics.TerminationModeEventual),
+		Entry("when the NodeClaim's grace period of 0 caps the policy's bound", lo.ToPtr(10*time.Minute), lo.ToPtr(time.Duration(0)),
+			metrics.TerminationModeForceful, metrics.TerminationModeForceful),
+		Entry("when the NodeClaim's grace period bounds the drain", nil, lo.ToPtr(20*time.Minute), metrics.TerminationModeEventual, metrics.TerminationModeEventual),
+	)
+
+	It("should start a condition's counter at 0 for a drain bound from another condition's policy", func() {
+		// The repair picks HighPriority, but takes its drain bound of 0 from LowPriority's policy.
+		useRepairPolicies([]cloudprovider.RepairPolicy{
+			{ConditionType: "LowPriority", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Priority: 10, TerminationGracePeriod: lo.ToPtr(time.Duration(0)), Action: cloudprovider.ReplaceNode},
+			{ConditionType: "HighPriority", ConditionStatus: corev1.ConditionFalse, ReasonRegex: ".*", TolerationDuration: 30 * time.Minute, Priority: 90, Action: cloudprovider.ReplaceNode},
+		})
+		newRepairController()
+		nodeClaim.Status.ImageID = "test-image"
+		initNode(nodeClaim, node)
+		markUnhealthy(node, "LowPriority")
+		markUnhealthy(node, "HighPriority")
+		unhealthyLabels := map[string]string{
+			disruption.RepairCondition.Name: "high_priority",
+			metrics.NodePoolLabel:           nodePool.Name,
+			metrics.CapacityTypeLabel:       v1.CapacityTypeOnDemand,
+			disruption.ImageID.Name:         "test-image",
+			metrics.TerminationModeLabel:    metrics.TerminationModeForceful,
+		}
+
+		ExpectSingletonReconciled(ctx, repairController)
+		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 0, unhealthyLabels)
+
+		env.Clock.Step(31 * time.Minute)
+		ExpectSingletonReconciled(ctx, repairController)
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(1))
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, unhealthyLabels)
+	})
+
+	It("should start the counter at 0 for a reboot policy's drain bound", func() {
+		useRepairPolicies([]cloudprovider.RepairPolicy{
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode, TerminationGracePeriod: lo.ToPtr(5 * time.Minute)},
+			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
+		})
+		newRepairController()
+		nodeClaim.Status.ImageID = "test-image"
+		initNode(nodeClaim, node)
+		markUnhealthyWithReason(node, "BadNode", "RebootMe")
+		unhealthyLabels := map[string]string{
+			disruption.RepairCondition.Name: "bad_node",
+			metrics.NodePoolLabel:           nodePool.Name,
+			metrics.CapacityTypeLabel:       v1.CapacityTypeOnDemand,
+			disruption.ImageID.Name:         "test-image",
+			metrics.TerminationModeLabel:    metrics.TerminationModeEventual,
+		}
+
+		ExpectSingletonReconciled(ctx, repairController)
+		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 0, unhealthyLabels)
+
+		// The pass that commits the reboot also counts it.
+		env.Clock.Step(11 * time.Minute)
+		ExpectSingletonReconciled(ctx, repairController)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
+		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, unhealthyLabels)
 	})
 
 	It("should delete an empty unhealthy node without pre-spinning a replacement", func() {
@@ -1271,8 +1390,9 @@ var _ = Describe("Repair", func() {
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 			ExpectNotFound(ctx, env.Client, nodeClaim)
 			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, map[string]string{
-				"condition":           "bad_node",
-				metrics.NodePoolLabel: nodePool.Name,
+				"condition":                  "bad_node",
+				metrics.NodePoolLabel:        nodePool.Name,
+				metrics.TerminationModeLabel: metrics.TerminationModeGraceful,
 			})
 		})
 

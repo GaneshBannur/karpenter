@@ -84,6 +84,9 @@ func (r *Repair) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
 	if c.Node == nil {
 		panic(fmt.Sprintf("repair candidate has no Node: %#v", c))
 	}
+	// An unhealthy node comes through here on each pass while it waits out its toleration, so a scrape usually sees its
+	// repair counter series at 0 before repair counts it.
+	r.initCandidateMetrics(c)
 	// Cluster state matches the Node against the repair policies as it changes; only the toleration is resolved here.
 	c.RepairPolicyResult = c.GetRepairResult(r.clock.Now())
 	// Resolve rejects an empty Action, so this also skips healthy Nodes and those still within toleration.
@@ -261,6 +264,21 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		}}, nil
 	}
 	return []Command{}, nil
+}
+
+// initCandidateMetrics creates the candidate's series for each condition it has that a policy matches. A repair can
+// take its condition from one policy and its drain bound from another, so each condition gets every policy's mode.
+func (r *Repair) initCandidateMetrics(c *Candidate) {
+	conditions := lo.FilterMap(c.Node.Status.Conditions, func(condition corev1.NodeCondition, _ int) (corev1.NodeConditionType, bool) {
+		return condition.Type, r.policyMatcher.Matches(condition)
+	})
+	if len(conditions) == 0 {
+		return
+	}
+	modes := lo.Map(r.cloudProvider.RepairPolicies(), func(p cloudprovider.RepairPolicy, _ int) string {
+		return repairTerminationMode(c.NodeClaim, effectiveDrainBound(c, health.RepairResult{TerminationGracePeriod: p.TerminationGracePeriod}))
+	})
+	InitRepairMetrics(c.NodeClaim, conditions, modes)
 }
 
 // commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
